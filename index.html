@@ -876,6 +876,7 @@ const App={
         // 只处理买卖类，其余直接跳过
         if(r.t!=='BUY' && r.t!=='BUY_LOW' && r.t!=='SELL' && r.t!=='STOP' && r.t!=='TRAIL' && r.t!=='BELOW') return;
         const k=key(r.t,i), kk=w.code+'_'+k;
+        if(this._held && this._held[kk]){ delete this._held[kk]; delete fired[kk]; }
         if(fired[kk]) return;
         let hit=false, title='', msg='';
         switch(r.t){
@@ -895,13 +896,14 @@ const App={
               msg=(r.note||'')+' ｜ 现价 '+fmt(px,3)+' 已达目标，建议卖出 '+fmt((r.ratio||0.33)*100,0)+'%'; }
             break;
           case 'STOP':
-            if(r.px>0 && px<=r.px){ hit=true;
+            // 自选股无逐笔记账，无持仓不放行止损，避免"没买也提示止损离场"
+            if(r.px>0 && px<=r.px && this._gateAlert('stop',w.code)){ hit=true;
               title='止损离场 '+fmt(r.px,3);
               msg=(r.note||'')+' ｜ 现价 '+fmt(px,3)+' 已跌破止损，按纪律离场，不猜底'; }
             break;
           case 'TRAIL': {
             const hi=(w.hi&&w.hi>px)?w.hi:px; w.hi=hi;
-            if(hi>0 && r.pct>0 && px<=hi*(1-r.pct/100)){ hit=true;
+            if(hi>0 && r.pct>0 && px<=hi*(1-r.pct/100) && this._gateAlert('stop',w.code)){ hit=true;
               title='移动止盈 回撤'+r.pct+'%';
               msg='从最高 '+fmt(hi,3)+' 回撤至 '+fmt(px,3)+'（阈值'+r.pct+'%），按纪律离场'; }
             break; }
@@ -911,7 +913,9 @@ const App={
             break;
         }
         if(hit){
-          fired[kk]={t:Date.now(),title:title,type:(r.t==='BUY'||r.t==='BUY_LOW')?'buy':((r.t==='STOP'||r.t==='BELOW'||r.t==='TRAIL')?'stop':'sell')};
+          const _ty=(r.t==='BUY'||r.t==='BUY_LOW')?'buy':((r.t==='STOP'||r.t==='BELOW'||r.t==='TRAIL')?'stop':'sell');
+          if(this._bootUntil && Date.now()<this._bootUntil && (_ty==='stop'||_ty==='sell')){ (this._held=this._held||{})[kk]=1; this._bootHold.push({code:w.code,type:_ty}); return; }
+          fired[kk]={t:Date.now(),title:title,type:_ty};
           let t2=title; if(t2.indexOf(_tag)!==0) t2=_tag+t2;
           this.pushAlert(fired[kk].type,t2,msg,w.code,nm);
           this.log('自选触发 '+nm+'：'+title);
@@ -938,7 +942,12 @@ const App={
     const _tag='\u3010'+_short+'\u3011';
     const fire=(k,type,title,msg)=>{
       const kk=_code+'_'+k;
+      if(this._held && this._held[kk]){ delete this._held[kk]; delete fired[kk]; }
       if(fired[kk])return;
+      // v14.1：基线期内的命中不写 fired，等基线结束后再正常补弹（避免吞掉买入信号）
+      if(this._bootUntil && Date.now()<this._bootUntil && (type==='stop'||type==='sell')){
+        this._bootHold.push({code:_code,type:type}); (this._held=this._held||{})[kk]=1; return;
+      }
       fired[kk]={t:Date.now(),title,type};
       if(typeof title==='string' && title.indexOf(_tag)!==0) title=_tag+title;
       this.pushAlert(type,title,msg,_code,_short);
@@ -965,7 +974,7 @@ const App={
             (r.note||'')+' ｜ 现价 '+fmt(px,3)+' 已回踩到位，可按计划挂单，挂不到不追');
           break;
         case 'SELL':
-          if(px>=r.px && r.px>0){
+          if(px>=r.px && r.px>0 && hold>0){
             const sh=Math.floor(hold*r.ratio/100)*100;
             fire(k,'sell','减仓信号 '+fmt(r.px,3),
               (r.note||'')+' ｜ 现价 '+fmt(px,3)+'，按比例 '+(r.ratio*100)+'% 约卖 '+sh+'股（回笼约 '+fmt(sh*r.px,0)+'元）');
@@ -1134,7 +1143,28 @@ const App={
   toggleStage(n){ this.stageDone[n]=!this.stageDone[n]; this.renderStages(); this.renderMaster(this.qt||{px:0,pre:0,chg:0,chgPct:0,vol:0,time:''});
     this.log('阶段 '+n+' 手动标记为 '+(this.stageDone[n]?'已完成':'未完成')); },
 
+  /* ===== v14.1 修复层 =====
+     ① 持仓闸门：sell/stop 类提醒必须该标的有持仓才放行
+        - 主线：读真实持仓 pos().qty
+        - 自选：无逐笔记账，一律不放行（自选只提醒买入类）
+        彻底消除"没持仓却提示减仓/约卖0股/止损离场"
+     ② 启动基线期：开始盯盘后 10 秒内已满足的规则只登记不弹窗，
+        避免一打开就被几十条历史状态刷屏 ===== */
+  _bootUntil:0, _bootHold:[], _held:{},
+  _gateAlert(type,code){
+    if(type==='sell'||type==='stop'){
+      const mainCode=(this.cfg&&this.cfg.code)||(window.Scheme&&Scheme.cur)||'';
+      const hold=(code===mainCode)?(this.pos?this.pos().qty:0):0;
+      if(!(hold>0)) return false;
+    }
+    // 基线期只压制 sell/stop（历史已破位状态），买入类不受影响，照常提醒
+    if(this._bootUntil && Date.now()<this._bootUntil && (type==='sell'||type==='stop')){ this._bootHold.push({code:code,type:type}); return false; }
+    return true;
+  },
+
   pushAlert(type,title,msg,code,short){
+    code=code||((this.cfg&&this.cfg.code)||Scheme.cur||'');
+    if(!this._gateAlert(type,code)) return;
     const box=$('alerts');
     if(box.querySelector('.idle'))box.innerHTML='';
     const ic={buy:'\uD83D\uDF05',sell:'\uD83D\uDF09',stop:'\u26D4',warn:'\u26A0\uFE0F',info:'\uD83D\uDD35'}[type]||'\uD83D\uDD35';
@@ -1430,6 +1460,16 @@ const App={
       this.timer=setInterval(()=>this.tick(),this.interval);
       this.log('开始盯盘，间隔 '+(this.interval/1000)+'s');
       this.toast('盯盘已启动','sell');
+      /* v14.1 启动基线：10秒内已触发的规则只登记不弹窗，结束后日志汇总 */
+      this._bootHold=[]; this._bootUntil=Date.now()+10000;
+      setTimeout(()=>{
+        const H=this._bootHold||[]; this._bootUntil=0; this._bootHold=[];
+        if(H.length && this.running){
+          const ns=[]; H.forEach(x=>{const n=x.code||''; if(n&&ns.indexOf(n)<0)ns.push(n);});
+          this.log('启动基线：'+H.length+' 条规则当前已处于触发状态（已折叠，涉及 '+(ns.join('、')||'—')+'）');
+          this.toast('有 '+H.length+' 条规则当前已满足，已折叠进日志，不再刷屏','info');
+        }
+      },10200);
     }else{
       b.textContent='▶ 开始盯盘';b.className='btn grn';
       if(this.timer){clearInterval(this.timer);this.timer=null;}
@@ -1516,6 +1556,7 @@ try{ App.init(); }catch(e){ document.write('<pre style="color:red">初始化失�
 </script>
 </body>
 </html>
+
 
 
 
