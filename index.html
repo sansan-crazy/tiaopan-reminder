@@ -45,6 +45,11 @@ canvas{display:block;width:100%;border-radius:8px;background:#fbfcfe}
 .alert{border-radius:10px;padding:12px 14px;margin-bottom:9px;font-size:13px;border-left:4px solid;display:flex;gap:11px;align-items:flex-start}
 .alert .ic{font-size:18px;line-height:1}
 .alert .bd{flex:1}
+.alert .stk{display:flex;align-items:center;gap:6px;margin-bottom:3px;cursor:pointer;font-size:11px;padding:1px 0;}
+.alert .stk b{color:#1a3a8f;font-weight:700;}
+.alert .stk .cd{background:#e8eeff;color:#3a5bc7;border-radius:3px;padding:0 4px;font-family:monospace;font-size:10px;letter-spacing:.3px;}
+.alert .stk .go{margin-left:auto;color:#9aa7c7;font-size:10px;}
+.alert .stk:hover b{text-decoration:underline;}
 .alert .ttl{font-weight:700;margin-bottom:2px}
 .alert .msg{color:#444;font-size:12.5px;line-height:1.65}
 .alert .tm{font-size:10px;color:#999;margin-top:4px}
@@ -725,23 +730,33 @@ const App={
   /* ===== 主循环 ===== */
   async tick(){
     const code=$('inCode').value.trim()||this.cfg.code;
+    // ③ 后台跳跃保护：标签页在后台/被节流时，只静默更新价格，不触发任何提醒，避免回前台一下子补弹一堆
+    const hidden = document.hidden;
+    const ts=Date.now();
+    const gap=this._lastTickTs? (ts-this._lastTickTs):0;
+    this._lastTickTs=ts;
+    // 若距上次tick远超设定间隔(>2.5倍)，视为从后台恢复或长卡顿：本轮只刷价、不评规则
+    const jump = gap > Math.max(this.interval*2.5, 60000);
     try{
-      const q=await this.fetchQt([code]);
+      // ① 批量请求：主标的 + 全部自选 一次性拉取(逗号拼接)，请求量从 N 次降到 1 次，避免免费接口限流
+      const allCodes=[code];
+      if(this.watch.length){ this.watch.forEach(w=>{ if(w.code&&w.code!==code)allCodes.push(w.code); }); }
+      const q=await this.fetchQt(allCodes);
       const d=q[code];
       if(d&&d.px>0){
-        this.qt=d; this.onQuote(d);
-        $('srcBadge').textContent='已连接 · '+d.name;
+        this.qt=d;
+        if(hidden||jump){ this._silentQuote(d); }   // 后台/跳跃：只更新价格数字，不评规则
+        else { this.onQuote(d); }                    // 前台正常：评规则、可触发提醒
+        $('srcBadge').textContent='已连接 · '+d.name+(allCodes.length>1?(' +'+(allCodes.length-1)+'自选'):'');
         $('srcBadge').className='badge g';
-        // 分时按 60 秒补点
-        if(now()-this.trendTs>58000){ this.trendTs=now();
+        // 分时按 60 秒补点（仅前台）
+        if(!hidden && now()-this.trendTs>58000){ this.trendTs=now();
           this.fetchTrend(code).then(t=>{if(t&&t.length){this.trend=t;this.draw();}});
         }
-        // 自选
+        // 自选行情（同一批请求已带回，直接填，不再发请求）
         if(this.watch.length){
-          const codes=this.watch.map(w=>w.code).filter(c=>c!==code);
-          if(codes.length){ try{ const w=await this.fetchQt(codes);
-            this.watch.forEach(x=>{ if(w[x.code])x.q=w[x.code]; });
-            this.renderWatch(); }catch(e){} }
+          this.watch.forEach(x=>{ if(q[x.code])x.q=q[x.code]; });
+          this.renderWatch();
         }
       }else{
         $('srcBadge').textContent='无数据(代码?)';$('srcBadge').className='badge a';
@@ -751,6 +766,31 @@ const App={
       this.log('抓取失败：'+e.message,'err');
     }
     this.draw();
+  },
+  // 静默刷价：只更新价格/盈亏显示，不触发任何提醒、不写fired（供后台/跳跃恢复时调用）
+  _silentQuote(d){
+    const px=d.px;
+    this.lastPx=px;
+    if(px>(this.pressHi||0))this.pressHi=px;
+    if(!this.pressLo||px<this.pressLo)this.pressLo=px;
+    $('qPx').textContent=fmt(px,3);
+    $('hPx').textContent=fmt(px,2);
+    const sg=d.chg>0?'+':'';
+    $('qChg').textContent=sg+fmt(d.chg)+' ('+sg+fmt(d.chgPct)+'%)';
+    $('qChg').className='chg '+(d.chg>0?'up':d.chg<0?'dn':'');
+    $('hChg').textContent=sg+fmt(d.chgPct)+'%';
+    $('hChg').className=d.chg>0?'up':d.chg<0?'dn':'';
+    $('qOpen').textContent=fmt(d.open,3);
+    $('qPre').textContent=fmt(d.pre,3);
+    $('qHigh').textContent=fmt(d.high,3);
+    $('qLow').textContent=fmt(d.low,3);
+    $('qVol').textContent=fmt(d.vol,0);
+    $('qAmt').textContent=fmt(d.amount/10000,1);
+    $('qB1').textContent=fmt(d.b1,3)+'×'+fmt(d.b1v,0);
+    $('qS1').textContent=fmt(d.a1,3)+'×'+fmt(d.a1v,0);
+    $('tickInfo').textContent='行情时间 '+(d.time||'--')+' · 本地 '+hms()+' · 日内高 '+fmt(this.pressHi,3)+' / 低 '+fmt(this.pressLo,3);
+    this.renderMaster(d);
+    this.renderPos();
   },
 
   onQuote(d){
@@ -794,11 +834,17 @@ const App={
     const now2=hms().slice(0,5);
     const fired=this.fired;
 
-    const key=(t,i)=>t+'_'+i;
+    const key=(t,i)=>((this.cfg&&this.cfg.code)||Scheme.cur)+'|'+t+'_'+i;
+    const _code=(this.cfg&&this.cfg.code)||Scheme.cur||'';
+    const _nm=(Scheme.lib[_code]&&Scheme.lib[_code].name)||_code;
+    const _short=_nm.replace(/\s*[\u00b7\u2022].*$/,'').trim()||_code;
+    const _tag='\u3010'+_short+'\u3011';
     const fire=(k,type,title,msg)=>{
-      if(fired[k])return;
-      fired[k]={t:Date.now(),title,type};
-      this.pushAlert(type,title,msg);
+      const kk=_code+'_'+k;
+      if(fired[kk])return;
+      fired[kk]={t:Date.now(),title,type};
+      if(typeof title==='string' && title.indexOf(_tag)!==0) title=_tag+title;
+      this.pushAlert(type,title,msg,_code,_short);
       this.log('触发 '+type+'：'+title);
       this.persistSoon();
       if(this.sound)this.beep(type);
@@ -809,36 +855,36 @@ const App={
       const k=key(r.t,i);
       switch(r.t){
         case 'BUY':
-          if(px>=r.px && (!fired[k]||!r.once)){
+          if(px>=r.px && r.px>0 && (!fired[k]||!r.once)){
             const cur=this.suggestPos();
             if(r.pos>cur-0.01||cur<1){
-              fire(k,'buy','🟥 买入信号 '+fmt(r.px,3),
+              fire(k,'buy','买入信号 '+fmt(r.px,3),
                 (r.note||'')+' ｜ 现价 '+fmt(px,3)+' 已触及，建议仓位至 '+r.pos+'成（约 '+fmt(cfg.cap*r.pos/10,0)+'元）');
             }
           }
           break;
         case 'BUY_LOW':
-          if(px<=r.px && r.px>0) fire(k,'buy','🟥 低吸挂单区 '+fmt(r.px,3),
+          if(px<=r.px && r.px>0) fire(k,'buy','低吸挂单区 '+fmt(r.px,3),
             (r.note||'')+' ｜ 现价 '+fmt(px,3)+' 已回踩到位，可按计划挂单，挂不到不追');
           break;
         case 'SELL':
           if(px>=r.px && r.px>0){
             const sh=Math.floor(hold*r.ratio/100)*100;
-            fire(k,'sell','🟩 减仓信号 '+fmt(r.px,3),
+            fire(k,'sell','减仓信号 '+fmt(r.px,3),
               (r.note||'')+' ｜ 现价 '+fmt(px,3)+'，按比例 '+(r.ratio*100)+'% 约卖 '+sh+'股（回笼约 '+fmt(sh*r.px,0)+'元）');
           }
           break;
         case 'STOP':
           if(px<=r.px && r.px>0 && hold>0){
             const pl=(px-avg)*hold;
-            fire(k,'stop','⛔ 止损触发 '+fmt(r.px,3),
+            fire(k,'stop','止损触发 '+fmt(r.px,3),
               (r.note||'')+' ｜ 现价 '+fmt(px,3)+' 已跌破，持仓 '+hold+'股 均价 '+fmt(avg,3)+'，预估'+(pl>=0?'盈亏 ':'亏损 ')+fmt(Math.abs(pl),0)+'元。收盘确认后执行，不盘中猜');
           }
           break;
         case 'TRAIL':
           if(hold>0&&this.pressHi>0){
             const trig=this.pressHi*(1-(r.pct||6)/100);
-            if(px<=trig) fire(k,'stop','⛔ 移动止盈 '+fmt(trig,3),
+            if(px<=trig) fire(k,'stop','移动止盈 '+fmt(trig,3),
               (r.note||'持仓期最高 '+fmt(this.pressHi,3)+'，回撤 '+(r.pct||6)+'% 到 '+fmt(trig,3)+' → 清仓离场'));
           }
           break;
@@ -849,7 +895,7 @@ const App={
           if(px<=r.px&&r.px>0) fire(k,'warn','▼ 跌破 '+fmt(r.px,3),(r.note||'')+' ｜ 现价 '+fmt(px,3)+'，注意方案是否作废');
           break;
         case 'VOL':
-          if(dayVol>=r.v&&r.v>0) fire(k,'info','📊 量能达标 '+fmt(dayVol,0)+'手',
+          if(dayVol>=r.v&&r.v>0) fire(k,'info','量能达标 '+fmt(dayVol,0)+'手',
             (r.note||'')+' ｜ 阈值 '+fmt(r.v,0)+'手，当前 '+fmt(dayVol,0)+'手');
           break;
         case 'TIME':
@@ -991,19 +1037,35 @@ const App={
   toggleStage(n){ this.stageDone[n]=!this.stageDone[n]; this.renderStages(); this.renderMaster(this.qt||{px:0,pre:0,chg:0,chgPct:0,vol:0,time:''});
     this.log('阶段 '+n+' 手动标记为 '+(this.stageDone[n]?'已完成':'未完成')); },
 
-  pushAlert(type,title,msg){
+  pushAlert(type,title,msg,code,short){
     const box=$('alerts');
     if(box.querySelector('.idle'))box.innerHTML='';
+    const ic={buy:'\uD83D\uDF05',sell:'\uD83D\uDF09',stop:'\u26D4',warn:'\u26A0\uFE0F',info:'\uD83D\uDD35'}[type]||'\uD83D\uDD35';
+    code=code||((this.cfg&&this.cfg.code)||Scheme.cur||'');
+    short=short||(((Scheme.lib[code]&&Scheme.lib[code].name)||code).replace(/\s*[\u00b7\u2022].*$/,'').trim()||code);
+    const num=(code.match(/(\d{6})/)||[])[1]||code;
     const el=document.createElement('div');
     el.className='alert '+type;
-    const ic={buy:'🟥',sell:'🟩',stop:'⛔',warn:'⚠️',info:'🔵'}[type]||'🔵';
-    el.innerHTML='<span class="ic">'+ic+'</span><div class="bd"><div class="ttl">'+title+
-      '</div><div class="msg">'+msg+'</div><div class="tm">'+hms()+'</div></div>';
+    el.innerHTML='<span class="ic">'+ic+'</span><div class="bd">'+
+      '<div class="stk"'+(code?' onclick="App.switchTo(\''+code+'\')" title="点击切换到该标的"':'')+'>'+
+        '<b>'+short+'</b><span class="cd">'+num+'</span>'+(code?'<span class="go">切换\u203a</span>':'')+'</div>'+
+      '<div class="ttl">'+this._stripTag(title)+'</div>'+
+      (msg?'<div class="msg">'+msg+'</div>':'')+
+      '<div class="tm">'+hms()+'</div></div>';
     box.insertBefore(el,box.firstChild);
     while(box.children.length>40)box.removeChild(box.lastChild);
-    this.logAlert({type,title,msg,t:Date.now()});
+    this.logAlert({type:type,title:title,msg:msg,t:Date.now(),code:code,short:short});
     this.renderAlertCnt();
   },
+  stkHtml(a){ const code=a.code||''; let nm=a.short||'';
+    if(!nm && code && Scheme.lib[code]) nm=Scheme.lib[code].name||'';
+    nm=(nm||'').replace(/\s*[\u00b7\u2022].*$/,'').trim();
+    const num=(code.match(/(\d{6})/)||[])[1]||'';
+    if(!nm && !num) return '';
+    return '<div class="stk"'+(code?' onclick="App.switchTo(\''+code+'\')" title="点击切换到该标的"':'')+'>'+
+      '<b>'+(nm||code)+'</b>'+(num?'<span class="cd">'+num+'</span>':'')+(code?'<span class="go">切换\u203a</span>':'')+'</div>';
+  },
+  _stripTag(t){ if(typeof t!=='string')return t; const m=t.match(/^\u3010[^\u3011]*\u3011\s*/); return m?t.slice(m[0].length):t; },
   logAlert(a){ this.alerts=this.alerts||[]; this.alerts.unshift(a); this.alerts=this.alerts.slice(0,120); this.persistSoon(); },
   renderAlerts(){
     const box=$('alerts');
@@ -1016,7 +1078,7 @@ const App={
         const d=new Date(a.t);
         const tm=String(d.getHours()).padStart(2,'0')+':'+String(d.getMinutes()).padStart(2,'0')+':'+String(d.getSeconds()).padStart(2,'0');
         return '<div class="alert '+a.type+'"><span class="ic">'+ic+'</span><div class="bd">'+
-          '<div class="ttl">'+a.title+'</div>'+(a.msg?'<div class="msg">'+a.msg+'</div>':'')+
+          this.stkHtml(a)+'<div class="ttl">'+this._stripTag(a.title)+'</div>'+(a.msg?'<div class="msg">'+a.msg+'</div>':'')+
           '<div class="tm">'+tm+'</div></div></div>';
       }).join('');
     }
@@ -1287,10 +1349,26 @@ const App={
 
   /* ===== 持久化 ===== */
   persist(){
-    try{localStorage.setItem(LS,JSON.stringify({
+    // ② 提醒记录存储上限收紧到 80 条，避免长期挂机把 localStorage 撑满
+    if(this.alerts&&this.alerts.length>80)this.alerts=this.alerts.slice(0,80);
+    const full={
       cfgText:$('cfgText').value,fired:this.fired,fills:this.fills,
       watch:this.watch,stageDone:this.stageDone,sound:this.sound,alerts:this.alerts,curCode:Scheme.cur,lib:Scheme.lib
-    }));}catch(e){}
+    };
+    try{ localStorage.setItem(LS,JSON.stringify(full)); }
+    catch(e){
+      // 配额超限降级：先丢提醒(占大头且可丢)，保住方案库/持仓/持仓阶段
+      try{
+        const slim=Object.assign({},full,{alerts:(this.alerts||[]).slice(0,20)});
+        localStorage.setItem(LS,JSON.stringify(slim));
+      }catch(e2){
+        try{
+          const core={fills:this.fills,watch:this.watch,stageDone:this.stageDone,
+            sound:this.sound,curCode:Scheme.cur,lib:Scheme.lib,cfgText:$('cfgText').value};
+          localStorage.setItem(LS,JSON.stringify(core));
+        }catch(e3){ /* 极端情况：仍失败则放弃本次写入，不影响运行 */ }
+      }
+    }
   },
   _pt:null,
   persistSoon(){clearTimeout(this._pt);this._pt=setTimeout(()=>this.persist(),400);},
@@ -1337,6 +1415,7 @@ document.addEventListener('DOMContentLoaded',()=>App.init());
 </script>
 </body>
 </html>
+
 
 
 
